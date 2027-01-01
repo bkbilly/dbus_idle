@@ -5,8 +5,12 @@ import logging
 from typing import Any, List, Optional, Type
 import subprocess
 import os
+import select
 import shlex
+import socket
+import struct
 import tempfile
+import threading
 
 
 logger = logging.getLogger("dbus_idle")
@@ -295,6 +299,234 @@ class X11IdleMonitor(IdleMonitor):
                 pass
             finally:
                 self.display = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class WaylandExtIdleMonitor(IdleMonitor):
+    """Pure-Python Wayland idle monitor using ext-idle-notify-v1.
+
+    Prefers protocol version 2 ``get_input_idle_notification``, which ignores
+    idle/sleep inhibitors, and falls back to version 1 ``get_idle_notification``
+    when the compositor only exposes v1.
+    """
+
+    _OBJ_DISPLAY = 1
+    _OBJ_REGISTRY = 2
+    _OBJ_SYNC = 3
+    _OBJ_SEAT = 4
+    _OBJ_NOTIFIER = 5
+    _OBJ_NOTIFICATION = 6
+    _TIMEOUT_MS = 1000
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._idle_since: Optional[float] = None
+        self._reader_error: Optional[Exception] = None
+        self._rx_buf = bytearray()
+        self.notifier_version = 0
+
+        wayland_display = os.environ.get("WAYLAND_DISPLAY")
+        if not wayland_display:
+            raise RuntimeError("WAYLAND_DISPLAY is not set")
+        if os.path.isabs(wayland_display):
+            sock_path = wayland_display
+        else:
+            runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+            if not runtime_dir:
+                raise RuntimeError("XDG_RUNTIME_DIR is not set")
+            sock_path = os.path.join(runtime_dir, wayland_display)
+
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(sock_path)
+            self.sock = sock
+            self._handshake()
+        except Exception:
+            self.close()
+            raise
+
+        self._thread = threading.Thread(target=self._event_loop, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _wl_str(value: str) -> bytes:
+        raw = value.encode("utf-8") + b"\x00"
+        pad = (-len(raw)) % 4
+        return struct.pack("<I", len(raw)) + raw + (b"\x00" * pad)
+
+    @staticmethod
+    def _unpack_str(payload: bytes, offset: int) -> tuple[str, int]:
+        (length,) = struct.unpack_from("<I", payload, offset)
+        offset += 4
+        end = offset + length
+        text = payload[offset : max(offset, end - 1)].decode("utf-8", errors="replace")
+        offset += length + ((-length) % 4)
+        return text, offset
+
+    def _send(self, obj_id: int, opcode: int, payload: bytes = b"") -> None:
+        if self.sock is None:
+            raise RuntimeError("Wayland socket is closed")
+        size = 8 + len(payload)
+        header = struct.pack("<II", obj_id, (size << 16) | opcode)
+        self.sock.sendall(header + payload)
+
+    def _recv_message(self, timeout: float = 2.0) -> Optional[tuple[int, int, bytes]]:
+        if self.sock is None:
+            return None
+        deadline = time.monotonic() + timeout
+        while True:
+            if len(self._rx_buf) >= 8:
+                obj_id, word = struct.unpack_from("<II", self._rx_buf, 0)
+                size = word >> 16
+                opcode = word & 0xFFFF
+                if size < 8:
+                    raise RuntimeError(f"Invalid Wayland message size: {size}")
+                if len(self._rx_buf) >= size:
+                    payload = bytes(self._rx_buf[8:size])
+                    del self._rx_buf[:size]
+                    return obj_id, opcode, payload
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([self.sock], [], [], remaining)
+            if not ready:
+                return None
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("Wayland compositor closed connection")
+            self._rx_buf.extend(chunk)
+
+    def _handle_display_event(self, opcode: int, payload: bytes) -> None:
+        if opcode == 0:  # wl_display.error
+            target_id, code = struct.unpack_from("<II", payload, 0)
+            message, _ = self._unpack_str(payload, 8)
+            raise RuntimeError(
+                f"Wayland protocol error on object {target_id} (code {code}): {message}"
+            )
+
+    def _handshake(self) -> None:
+        # wl_display.get_registry (1) + wl_display.sync (0)
+        self._send(self._OBJ_DISPLAY, 1, struct.pack("<I", self._OBJ_REGISTRY))
+        self._send(self._OBJ_DISPLAY, 0, struct.pack("<I", self._OBJ_SYNC))
+
+        seat: Optional[tuple[int, int]] = None
+        notifier: Optional[tuple[int, int]] = None
+        done = False
+        while not done:
+            msg = self._recv_message(timeout=2.0)
+            if msg is None:
+                raise RuntimeError("Timed out waiting for Wayland registry")
+            obj_id, opcode, payload = msg
+            if obj_id == self._OBJ_DISPLAY:
+                self._handle_display_event(opcode, payload)
+            elif obj_id == self._OBJ_REGISTRY and opcode == 0:
+                (global_name,) = struct.unpack_from("<I", payload, 0)
+                interface, off = self._unpack_str(payload, 4)
+                (version,) = struct.unpack_from("<I", payload, off)
+                if interface == "wl_seat" and seat is None:
+                    seat = (global_name, min(version, 1))
+                elif interface == "ext_idle_notifier_v1" and notifier is None:
+                    notifier = (global_name, min(version, 2))
+            elif obj_id == self._OBJ_SYNC and opcode == 0:
+                done = True
+
+        if seat is None:
+            raise RuntimeError("Wayland compositor does not expose wl_seat")
+        if notifier is None:
+            raise RuntimeError(
+                "Wayland compositor does not expose ext_idle_notifier_v1"
+            )
+
+        seat_name, seat_ver = seat
+        notifier_name, notifier_ver = notifier
+        self.notifier_version = notifier_ver
+
+        # wl_registry.bind (opcode 0)
+        self._send(
+            self._OBJ_REGISTRY,
+            0,
+            struct.pack("<I", seat_name)
+            + self._wl_str("wl_seat")
+            + struct.pack("<II", seat_ver, self._OBJ_SEAT),
+        )
+        self._send(
+            self._OBJ_REGISTRY,
+            0,
+            struct.pack("<I", notifier_name)
+            + self._wl_str("ext_idle_notifier_v1")
+            + struct.pack("<II", notifier_ver, self._OBJ_NOTIFIER),
+        )
+
+        # Opcode 2 (v2) ignores idle inhibitors; opcode 1 (v1) honors them.
+        req_opcode = 2 if notifier_ver >= 2 else 1
+        self._send(
+            self._OBJ_NOTIFIER,
+            req_opcode,
+            struct.pack("<III", self._OBJ_NOTIFICATION, self._TIMEOUT_MS, self._OBJ_SEAT),
+        )
+        logger.debug(
+            "Using ext_idle_notifier_v1 v%d (opcode %d)", notifier_ver, req_opcode
+        )
+
+    def _event_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                msg = self._recv_message(timeout=0.5)
+                if msg is None:
+                    continue
+                obj_id, opcode, payload = msg
+                if obj_id == self._OBJ_DISPLAY:
+                    self._handle_display_event(opcode, payload)
+                elif obj_id == self._OBJ_NOTIFICATION:
+                    with self._lock:
+                        if opcode == 0:  # idled
+                            self._idle_since = time.monotonic() - (
+                                self._TIMEOUT_MS / 1000.0
+                            )
+                        elif opcode == 1:  # resumed
+                            self._idle_since = None
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    self._reader_error = exc
+                break
+
+    def get_dbus_idle(self) -> float:
+        if self._reader_error is not None:
+            raise RuntimeError("Wayland idle monitor failed") from self._reader_error
+        if self.sock is None:
+            raise RuntimeError("Wayland idle monitor is closed")
+        with self._lock:
+            idle_since = self._idle_since
+        if idle_since is None:
+            return 0.0
+        return max(0.0, (time.monotonic() - idle_since) * 1000.0)
+
+    def close(self) -> None:
+        self._stop_event.set()
+        sock = self.sock
+        self.sock = None
+        if sock is not None:
+            try:
+                if self.notifier_version:
+                    hdr = struct.pack("<II", self._OBJ_NOTIFICATION, 8 << 16)
+                    sock.sendall(hdr)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
 
     def __del__(self) -> None:
         self.close()
